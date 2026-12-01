@@ -15,10 +15,23 @@ data class Drive(
     val method: String,
 )
 
+/**
+ * A drive's recorded result is a problem unless it is a pass.  erase
+ * records "Successfully Erased" for a drive that passed, and otherwise
+ * "Erase Failed", "Erase Incomplete" (the readback found data left) or
+ * "Erase Abandoned".  The same rule as the report server's result_bad().
+ */
+fun resultBad(r: String): Boolean {
+    val t = r.trim()
+    return t.isNotEmpty() && !t.startsWith("successfully", ignoreCase = true)
+}
+
 /** One erase session as reported by /api/sessions and /api/session/<id>. */
 data class Session(
     val id: String,
-    val status: String,           // erasing | complete | failures | stalled
+    // erasing | verifying | finalizing | stalled | complete | failures |
+    // refused | aborted | destruction
+    val status: String,
     val started: String,
     val ended: String,
     val org: String,
@@ -34,6 +47,7 @@ data class Session(
     val done: Map<String, Boolean>,       // dev -> pass/fail (live)
     val results: Map<String, String>,     // dev -> final result text
     val files: List<String>,
+    val station: Boolean,                 // one bay of an Erase Station run
 ) {
     val machineLabel: String
         get() {
@@ -42,9 +56,22 @@ data class Session(
             return if (name.isNotBlank()) name else "Session $id"
         }
 
+    /** Still working through its erase, verification or logs. */
+    val live: Boolean
+        get() = status == "erasing" || status == "verifying" || status == "finalizing"
+
+    /** Ended: the report server will not change its outcome any more. */
+    val isFinal: Boolean
+        get() = status in setOf("complete", "failures", "refused", "aborted", "destruction")
+
+    /**
+     * Drives that did not pass: a failed erase as soon as it is reported,
+     * and a result other than a pass once the session is past its live
+     * phases, as the server's session page shows them.
+     */
     val failedDevs: Set<String>
         get() = done.filterValues { !it }.keys +
-                results.filterValues { it.contains("fail", ignoreCase = true) }.keys
+            (if (live) emptySet() else results.filterValues { resultBad(it) }.keys)
 }
 
 object Parse {
@@ -97,6 +124,7 @@ object Parse {
             done = done,
             results = results,
             files = files,
+            station = o.optJSONObject("station") != null,
         )
     }
 }

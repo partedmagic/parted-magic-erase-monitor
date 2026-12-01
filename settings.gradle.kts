@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "Parted Magic Erase Monitor"
+rootProject.name = "Erase Station Monitor"
 include(":app")

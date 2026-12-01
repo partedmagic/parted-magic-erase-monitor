@@ -1,4 +1,4 @@
-# Parted Magic Erase Monitor — R8 keep rules.
+# Erase Station Monitor: R8 keep rules.
 #
 # No rules are required beyond the defaults in proguard-android-optimize.txt
 # and the consumer rules the AndroidX / Compose / coroutines AARs ship with

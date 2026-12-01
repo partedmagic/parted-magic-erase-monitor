@@ -10,9 +10,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -57,13 +57,13 @@ object Notifier {
     fun foreground(ctx: Context, text: String): Notification =
         NotificationCompat.Builder(ctx, CH_MONITOR)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Parted Magic Erase Monitor")
+            .setContentTitle(ctx.getString(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(tapIntent(ctx, null))
             .build()
 
-    fun alert(ctx: Context, id: Int, title: String, text: String, sessionId: String) {
+    fun alert(ctx: Context, id: Int, title: String, text: String, sessionId: String?) {
         val n = NotificationCompat.Builder(ctx, CH_ALERTS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
@@ -79,14 +79,16 @@ object Notifier {
 /**
  * Foreground service: polls /api/sessions every POLL_SECONDS, diffs against
  * the last notified state, and raises alerts for new drive failures, newly
- * stalled sessions, and completions.  State persists in Prefs so a service
- * restart does not replay old alerts.
+ * stalled sessions, and sessions that end, worded as the report server's
+ * own alerts.  State persists in Prefs so a service restart does not
+ * replay old alerts.
  */
 class MonitorService : Service() {
 
     companion object {
         const val POLL_SECONDS = 30L
         private const val FG_ID = 1
+        private const val STOPPED_ID = 2
 
         fun start(ctx: Context) {
             val i = Intent(ctx, MonitorService::class.java)
@@ -101,6 +103,7 @@ class MonitorService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var nextNoteId = 100
     private var polling = false
+    private var fgText = "Connecting…"
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -110,12 +113,38 @@ class MonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(FG_ID, Notifier.foreground(this, "Connecting…"))
+        try {
+            startForeground(FG_ID, Notifier.foreground(this, fgText))
+        } catch (e: IllegalStateException) {
+            // Android 12 and later refuse a foreground service started from
+            // the background (a restart after the system ended the app).
+            // Monitoring starts again the next time the app is opened.
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        // Running again: the notice that it had stopped no longer holds.
+        getSystemService(NotificationManager::class.java).cancel(STOPPED_ID)
         if (!polling) {
             polling = true
             scope.launch { pollLoop() }
         }
         return START_STICKY
+    }
+
+    /**
+     * Android 15 and later let a data sync service run about six hours in
+     * a day, counted again from each time the app is opened, and end the
+     * app if the service does not stop when told.  Stop, say so, and let
+     * the next opening of the app start monitoring again.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Notifier.alert(
+            this, STOPPED_ID, "Background monitoring stopped",
+            "Android limits how long it can run in the background. Open the " +
+                "app to start it again.",
+            null
+        )
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -125,14 +154,14 @@ class MonitorService : Service() {
 
     private suspend fun pollLoop() {
         while (scope.isActive) {
-            val base = Prefs.serverBase(this)
-            if (base.isEmpty()) {
-                updateForeground("No server configured")
+            val srv = Prefs.server(this)
+            if (srv.base.isEmpty()) {
+                updateForeground("No report server is set")
             } else {
                 try {
-                    val sessions = Api.sessions(base)
+                    val sessions = Api.sessions(srv)
                     diffAndNotify(sessions)
-                    val live = sessions.count { it.status == "erasing" }
+                    val live = sessions.count { it.live }
                     val stalled = sessions.count { it.status == "stalled" }
                     updateForeground(
                         buildString {
@@ -141,8 +170,10 @@ class MonitorService : Service() {
                             append(" · ${sessions.size} total")
                         }
                     )
+                } catch (e: CancellationException) {
+                    throw e                 // the service is stopping
                 } catch (e: Exception) {
-                    updateForeground("Server unreachable — on shop Wi-Fi?")
+                    updateForeground("Cannot read the report server. Open the app to see why.")
                 }
             }
             delay(POLL_SECONDS * 1000)
@@ -150,16 +181,27 @@ class MonitorService : Service() {
     }
 
     private fun updateForeground(text: String) {
+        fgText = text
         getSystemService(NotificationManager::class.java)
             .notify(FG_ID, Notifier.foreground(this, text))
     }
 
+    private fun alert(title: String, text: String, sessionId: String) =
+        Notifier.alert(this, nextNoteId++, title, text, sessionId)
+
     /**
      * Persisted shape: { "<sid>": {"status": "...", "failed": ["/dev/sdb"],
      * "final": true } }
+     *
+     * The first poll after monitoring is turned on in Settings only takes
+     * note of what the server already holds: a server keeps its whole
+     * history, and every old session would otherwise alert at once.  After
+     * that, alerts come from changes only, also across a restart of the
+     * service, so what ended while Android had stopped it still alerts.
      */
     private fun diffAndNotify(sessions: List<Session>) {
         val prev = JSONObject(Prefs.lastState(this))
+        val baseline = !Prefs.hasLastState(this)
         val next = JSONObject()
         val wantFail = Prefs.alertFailures(this)
         val wantStall = Prefs.alertStalled(this)
@@ -173,48 +215,81 @@ class MonitorService : Service() {
             }
             val oldStatus = old.optString("status", "")
             val oldFinal = old.optBoolean("final", false)
+            val bad = s.failedDevs
+            val liveFailed = s.done.filterValues { !it }.keys
 
-            val newlyFailed = s.failedDevs - oldFailed
-            if (wantFail) {
-                for (dev in newlyFailed.sorted()) {
-                    Notifier.alert(
-                        this, nextNoteId++,
-                        "Drive FAILED — ${s.machineLabel}",
-                        "$dev failed to erase (session ${s.id})",
+            if (!baseline && !oldFinal) {
+                // A drive the erase reported as failed, while it runs.
+                if (wantFail) {
+                    for (dev in (liveFailed - oldFailed).sorted()) {
+                        alert(
+                            "Drive FAILED - ${s.machineLabel}",
+                            "$dev failed to erase (session ${s.id}).",
+                            s.id
+                        )
+                    }
+                }
+
+                if (wantStall && s.status == "stalled" && oldStatus != "stalled") {
+                    alert(
+                        "Session STALLED - ${s.machineLabel}",
+                        "No word from the erasing computer (session ${s.id}). " +
+                            "${s.nDone}/${s.nTotal} drive(s) had completed; what " +
+                            "it sent so far is safe on the server.",
                         s.id
                     )
                 }
-            }
 
-            if (wantStall && s.status == "stalled" && oldStatus != "stalled") {
-                Notifier.alert(
-                    this, nextNoteId++,
-                    "Session STALLED — ${s.machineLabel}",
-                    "No traffic for 90s. ${s.nDone}/${s.nTotal} drives had " +
-                        "completed; evidence so far is safe on the server.",
-                    s.id
-                )
-            }
-
-            val isFinal = s.status == "complete" || s.status == "failures"
-            if (wantDone && isFinal && !oldFinal) {
-                val failed = s.failedDevs
-                val title =
-                    if (failed.isEmpty()) "Erase complete — ${s.machineLabel}"
-                    else "Finished with FAILURES — ${s.machineLabel}"
-                val text =
-                    if (failed.isEmpty()) "All ${s.nTotal} drive(s) passed."
-                    else "${failed.size} of ${s.nTotal} drive(s) failed: " +
-                        failed.sorted().joinToString(", ")
-                Notifier.alert(this, nextNoteId++, title, text, s.id)
+                // The session ended.  A passed drive of an Erase Station run
+                // does not alert: its bay said so, and a busy station would
+                // send hundreds a day.  Failures always do.
+                if (s.isFinal && oldStatus != s.status) {
+                    val quietStation = s.station && bad.isEmpty()
+                    if (wantDone && !quietStation) {
+                        val (title, text) = ending(s, bad)
+                        alert(title, text, s.id)
+                    } else if (wantFail) {
+                        // Results other than a pass (Erase Incomplete, Erase
+                        // Abandoned) that no alert has named yet.
+                        for (dev in (bad - liveFailed - oldFailed).sorted()) {
+                            alert(
+                                "Drive FAILED - ${s.machineLabel}",
+                                "$dev did not pass: ${s.results[dev] ?: "failed"} " +
+                                    "(session ${s.id}).",
+                                s.id
+                            )
+                        }
+                    }
+                }
             }
 
             next.put(s.id, JSONObject().apply {
                 put("status", s.status)
-                put("failed", JSONArray(s.failedDevs.sorted()))
-                put("final", isFinal || oldFinal)
+                put("failed", JSONArray(bad.sorted()))
+                put("final", s.isFinal || oldFinal)
             })
         }
         Prefs.setLastState(this, next.toString())
+    }
+
+    /** The alert for a session that ended, as the report server words it. */
+    private fun ending(s: Session, bad: Set<String>): Pair<String, String> {
+        val m = s.machineLabel
+        return when {
+            s.status == "refused" -> "Erase REFUSED - $m" to
+                "No drive was erased: the unattended run refused its policy " +
+                "(session ${s.id}). The reasons are on the session page."
+            s.status == "aborted" -> "Erase ABORTED - $m" to
+                "No drive was erased: the run was aborted at the console " +
+                "(session ${s.id})."
+            s.status == "destruction" -> "Destruction certificate - $m" to
+                "A physical destruction certificate was received " +
+                "(session ${s.id})."
+            bad.isNotEmpty() -> "Finished with FAILURES - $m" to
+                "${bad.size} of ${s.nTotal} drive(s) did not pass: " +
+                bad.sorted().joinToString(", ") + " (session ${s.id})."
+            else -> "Erase complete - $m" to
+                "All ${s.nTotal} drive(s) passed (session ${s.id})."
+        }
     }
 }
